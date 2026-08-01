@@ -1,0 +1,8 @@
+# Runtime dependencies. Dev/test extras live in requirements-dev.txt.
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+pydantic-settings>=2.2
+prometheus-client>=0.14
+redis>=5.0
+httpx>=0.27
