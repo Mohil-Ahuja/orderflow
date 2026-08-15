@@ -1,0 +1,126 @@
+# Full stack: load balancer -> N API replicas -> Redis queue -> M worker
+# replicas, with Prometheus scraping every replica and Grafana on top.
+#
+#   docker compose up -d --build
+#   docker compose up -d --scale api=5 --scale worker=4   # scale horizontally
+#   docker compose run --rm tests                          # test suite in-image
+#
+#   API        http://localhost:8000
+#   Prometheus http://localhost:9090
+#   Grafana    http://localhost:3000  (admin / admin)
+
+x-service-env: &service-env
+  OPS_BACKEND: redis
+  OPS_REDIS_URL: redis://redis:6379/0
+  OPS_LOG_LEVEL: INFO
+  OPS_QUEUE_MAX_SIZE: "20000"
+  # Simulated downstream latency and failure rate; tune to shape the load test.
+  OPS_PROCESS_TIME_MS: "25"
+  OPS_PROCESS_TIME_JITTER_MS: "15"
+  OPS_FAILURE_RATE: "0.01"
+
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory-policy", "noeviction"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build:
+      context: .
+      target: base
+    environment:
+      <<: *service-env
+      # API replicas are pure producers: no worker loop competes for their
+      # event loop, so request latency stays independent of backlog size.
+      OPS_RUN_WORKERS: "false"
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 3
+    expose:
+      - "8000"
+
+  worker:
+    build:
+      context: .
+      target: base
+    environment:
+      <<: *service-env
+      OPS_RUN_WORKERS: "true"
+      OPS_WORKER_CONCURRENCY: "8"
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      replicas: 2
+    # Workers still serve HTTP so Prometheus can scrape their queue and
+    # processing metrics; they receive no user traffic.
+    expose:
+      - "8000"
+
+  lb:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./deploy/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "8000:8000"
+    depends_on:
+      - api
+
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
+    ports:
+      - "9090:9090"
+    depends_on:
+      - api
+      - worker
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+
+  # One-shot: run the whole suite (with the coverage gate) inside the image.
+  tests:
+    build:
+      context: .
+      target: test
+    environment:
+      OPS_BACKEND: memory
+    profiles: ["tools"]
+
+  # One-shot: drive load at the load balancer from inside the network.
+  #   docker compose run --rm loadgen --rps 800 --duration 60 --wait-drain 120
+  loadgen:
+    build:
+      context: .
+      target: base
+    entrypoint: ["python", "-m", "loadtest.harness", "--url", "http://lb:8000"]
+    command: ["--concurrency", "50", "--duration", "30", "--wait-drain", "60"]
+    depends_on:
+      - lb
+    profiles: ["tools"]
