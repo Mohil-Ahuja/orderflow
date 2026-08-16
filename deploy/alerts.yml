@@ -1,0 +1,60 @@
+groups:
+  - name: order-service-slo
+    rules:
+      # Recording rules keep the dashboard panels cheap and consistent.
+      - record: job:http_request_latency_seconds:p99
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (job, le) (rate(http_request_duration_seconds_bucket[1m]))
+          )
+
+      - record: job:http_error_ratio:rate1m
+        expr: |
+          sum by (job) (rate(http_requests_total{status=~"5.."}[1m]))
+            /
+          clamp_min(sum by (job) (rate(http_requests_total[1m])), 1e-9)
+
+      - alert: HighApiErrorRate
+        expr: job:http_error_ratio:rate1m{job="order-api"} > 0.01
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: "API 5xx rate above 1% for 2 minutes"
+          description: "Error ratio is {{ $value | humanizePercentage }} on {{ $labels.job }}."
+
+      - alert: HighApiLatencyP99
+        expr: job:http_request_latency_seconds:p99{job="order-api"} > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p99 latency above 500ms"
+
+      - alert: OrderBacklogGrowing
+        expr: |
+          sum(order_queue_depth) > 1000
+            and
+          deriv(sum(order_queue_depth)[5m:30s]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Order backlog is deep and still growing — add worker replicas"
+
+      - alert: WorkerPoolSaturated
+        expr: sum(worker_busy) / clamp_min(sum(worker_pool_size), 1) > 0.9
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Workers busy >90% of the time — scale the worker deployment"
+
+      - alert: OrdersFailingPermanently
+        expr: sum(rate(orders_processed_total{result="failed"}[5m])) > 0.5
+        for: 5m
+        labels:
+          severity: page
+        annotations:
+          summary: "Orders are exhausting their retries"

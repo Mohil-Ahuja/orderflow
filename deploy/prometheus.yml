@@ -1,0 +1,39 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+  external_labels:
+    stack: order-processing
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # Docker's embedded DNS resolves the compose service name to every replica,
+  # so scaling with `--scale api=N` adds targets without editing this file.
+  - job_name: order-api
+    dns_sd_configs:
+      - names: ["api"]
+        type: A
+        port: 8000
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+      - target_label: role
+        replacement: api
+
+  - job_name: order-worker
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 8000
+        refresh_interval: 10s
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: instance
+      - target_label: role
+        replacement: worker
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
